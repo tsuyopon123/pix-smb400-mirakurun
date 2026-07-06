@@ -40,6 +40,28 @@ if [ -f "$PIDFILE" ]; then
 fi
 echo $$ > "$PIDFILE"
 
+# --- Neutralize crash_dump32 (zombie fork-bomb / brick prevention) ---
+# On this box a crashing native process's debuggerd handler forks crash_dump32,
+# which ptrace-attaches the crasher.  Under a crash storm these tangle into
+# unreapable ptrace zombies (init is fine — it reaps normal orphans — but a
+# traced zombie can only be cleared by a REBOOT) and can self-fork into a brick.
+# Replacing crash_dump32 with a no-op makes a crash exit cleanly and be reaped
+# normally, so no zombie pile ever builds and the box never needs a reboot to
+# recover.  This is a runtime bind-mount: it does NOT modify the read-only
+# /system partition and it disappears on reboot (re-applied here every start).
+# Trade-off: native crashes no longer write tombstones.  SELinux is permissive
+# on this device, so the label mismatch on the bind target is ignored.
+NOOP=/data/local/tmp/noop_crashdump
+if ! grep -q " /system/bin/crash_dump32 " /proc/mounts 2>/dev/null; then
+    printf '#!/system/bin/sh\nexit 0\n' > "$NOOP"
+    chmod 755 "$NOOP"
+    if mount --bind "$NOOP" /system/bin/crash_dump32 2>/dev/null; then
+        echo "[mirakurun] crash_dump32 neutralized (no-op bind-mount)" >> "$LOG"
+    else
+        echo "[mirakurun] WARNING: could not bind-mount no-op over crash_dump32" >> "$LOG"
+    fi
+fi
+
 # ACAS master key is optional for startup but required for descrambling.
 if [ ! -s /data/local/tmp/.acas_key ]; then
     echo "[mirakurun] warning: /data/local/tmp/.acas_key missing — streams will be scrambled." >> "$LOG"

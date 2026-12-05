@@ -286,9 +286,103 @@ static const uint8_t *psi_section(const uint8_t *pkt, int *seclen_out) {
     return sec;
 }
 
-static void parse_pat(const uint8_t *pkt) {
-    int seclen; const uint8_t *sec = psi_section(pkt, &seclen);
-    if (!sec || sec[0] != 0x00) return;
+/* -------------------------------------------------------------------
+ * Multi-packet PSI section assembly (PAT / PMT).
+ *
+ * A PMT with many data-broadcast components easily exceeds one TS packet
+ * (e.g. 201-222 bytes on terrestrial stations).  psi_section() only sees the
+ * first packet, so ES entries in the continuation packet never got an ECM
+ * mapping and stayed scrambled.  These helpers reassemble whole sections
+ * (pointer_field, continuity_counter, CRC32 checked) before parsing.
+ * ------------------------------------------------------------------- */
+#define PSI_MAX_SEC (3 + 1021)          /* header + max section_length */
+#define MAX_ASM 16
+typedef struct {
+    uint16_t pid;
+    int      used;
+    int      active;                    /* collecting a section        */
+    int      len;                       /* bytes collected             */
+    int      cc;                        /* last continuity_counter     */
+    uint8_t  buf[PSI_MAX_SEC];
+} SecAsm;
+static SecAsm g_asm[MAX_ASM];
+
+static uint32_t crc32_mpeg(const uint8_t *d, int n) {
+    uint32_t c = 0xffffffffu;
+    for (int i = 0; i < n; i++) {
+        c ^= (uint32_t)d[i] << 24;
+        for (int b = 0; b < 8; b++) c = (c & 0x80000000u) ? (c << 1) ^ 0x04c11db7u : (c << 1);
+    }
+    return c;
+}
+
+static SecAsm *asm_for(int pid) {
+    for (int i = 0; i < MAX_ASM; i++) if (g_asm[i].used && g_asm[i].pid == pid) return &g_asm[i];
+    for (int i = 0; i < MAX_ASM; i++)
+        if (!g_asm[i].used) { g_asm[i] = (SecAsm){0}; g_asm[i].used = 1; g_asm[i].pid = (uint16_t)pid; g_asm[i].cc = -1; return &g_asm[i]; }
+    return NULL;
+}
+
+typedef void (*SecHandler)(const uint8_t *sec, int seclen);
+
+/* Append bytes to the in-progress section; deliver it when complete. */
+static void asm_append(SecAsm *a, const uint8_t *p, int n, SecHandler cb) {
+    while (n > 0 && a->active) {
+        int need = (a->len < 3) ? 3 - a->len
+                 : 3 + (((a->buf[1] & 0x0f) << 8) | a->buf[2]) - a->len;
+        int take = n < need ? n : need;
+        if (a->len + take > PSI_MAX_SEC) { a->active = 0; return; }
+        memcpy(a->buf + a->len, p, take);
+        a->len += take; p += take; n -= take;
+        if (a->len < 3) continue;
+        int total = 3 + (((a->buf[1] & 0x0f) << 8) | a->buf[2]);
+        if (total > PSI_MAX_SEC || total < 3 + 4) { a->active = 0; return; }
+        if (a->len == total) {
+            a->active = 0;
+            if (crc32_mpeg(a->buf, total) == 0) cb(a->buf, total - 3);
+        }
+    }
+}
+
+/* Feed one TS packet of a PSI PID; calls cb(sec, section_length) per section. */
+static void psi_feed(int pid, const uint8_t *pkt, SecHandler cb) {
+    SecAsm *a = asm_for(pid);
+    if (!a) return;
+    int afc = (pkt[3] >> 4) & 0x3;
+    if (!(afc & 0x1)) return;                       /* no payload */
+    int cc = pkt[3] & 0x0f;
+    int pusi = (pkt[1] >> 6) & 1;
+    if (a->cc >= 0 && cc == a->cc) return;          /* duplicate packet */
+    if (a->cc >= 0 && cc != ((a->cc + 1) & 0x0f)) a->active = 0;  /* lost: drop partial */
+    a->cc = cc;
+    int off = 4;
+    if (afc & 0x2) off = 5 + pkt[4];
+    if (off >= TS_PKT) return;
+    const uint8_t *p = pkt + off;
+    int n = TS_PKT - off;
+    if (pusi) {
+        int ptr = p[0];
+        p++; n--;
+        if (ptr > n) { a->active = 0; return; }
+        asm_append(a, p, ptr, cb);                  /* tail of previous section */
+        p += ptr; n -= ptr;
+        while (n > 0 && p[0] != 0xff) {             /* new section(s) start here */
+            a->active = 1; a->len = 0;
+            int before = n;
+            const uint8_t *q = p;
+            asm_append(a, q, n, cb);
+            if (a->active) return;                  /* continues in next packet */
+            int used = 3 + (((a->buf[1] & 0x0f) << 8) | a->buf[2]);
+            if (used <= 0 || used > before) return;
+            p += used; n -= used;
+        }
+    } else {
+        asm_append(a, p, n, cb);
+    }
+}
+
+static void parse_pat_section(const uint8_t *sec, int seclen) {
+    if (sec[0] != 0x00) return;
     const uint8_t *body = sec + 8;
     int blen = seclen - 5 - 4; /* section_length - 5(hdr after len) - 4(crc) */
     for (int i = 0; i + 4 <= blen; i += 4) {
@@ -312,17 +406,18 @@ static int scan_ca_desc(const uint8_t *d, int len) {
     return -1;
 }
 
-static void parse_pmt(const uint8_t *pkt) {
-    int seclen; const uint8_t *sec = psi_section(pkt, &seclen);
-    if (!sec || sec[0] != 0x02) return;
+static void parse_pmt_section(const uint8_t *sec, int seclen) {
+    if (sec[0] != 0x02 || seclen < 9 + 4) return;
     int total = seclen - 4;          /* exclude CRC; relative to sec+3 */
     int pil = ((sec[10] & 0x0f) << 8) | sec[11];
+    if (12 + pil > total + 3) return;
     int prog_ecm = scan_ca_desc(sec + 12, pil);
     if (prog_ecm >= 0) find_or_make_ecm_slot((uint16_t)prog_ecm);
     int es = 12 + pil;
     while (es + 5 <= total + 3) {
         int epid = ((sec[es + 1] & 0x1f) << 8) | sec[es + 2];
         int il   = ((sec[es + 3] & 0x0f) << 8) | sec[es + 4];
+        if (es + 5 + il > total + 3) break;  /* truncated ES_info: stop */
         int es_ecm = scan_ca_desc(sec + es + 5, il);
         int ecm_pid = (es_ecm >= 0) ? es_ecm : prog_ecm;
         if (epid < NPID && ecm_pid >= 0) {
@@ -463,8 +558,8 @@ int main(int argc, char **argv) {
             int pusi = (pkt[1] >> 6) & 1;
             int tsc  = (pkt[3] >> 6) & 3;
 
-            if (pid == 0x0000 && pusi)            parse_pat(pkt);
-            else if (pid < NPID && g_is_pmt[pid] && pusi) parse_pmt(pkt);
+            if (pid == 0x0000)                   psi_feed(pid, pkt, parse_pat_section);
+            else if (pid < NPID && g_is_pmt[pid]) psi_feed(pid, pkt, parse_pmt_section);
             if (pid < NPID && g_is_ecm[pid] && pusi) {
                 for (int s = 0; s < MAX_ECM; s++)
                     if (g_ecm[s].used && g_ecm[s].pid == pid) { process_ecm(s, pkt); break; }
